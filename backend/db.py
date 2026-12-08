@@ -122,25 +122,12 @@ def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
     return conn
-
-
-# 边键唯一性兜底:帧单号/样本标号主键不撞(旧库若已有重复键则跳过,由串行锁+事务兜底)
-INDEXES = (
-    "CREATE UNIQUE INDEX IF NOT EXISTS ux_sample_inbound_tag ON sample_inbound(sample_tag)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS ux_frame_parse_frame_no ON frame_parse(frame_no)",
-)
 
 
 def ensure_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
-        for sql in INDEXES:
-            try:
-                conn.execute(sql)
-            except sqlite3.IntegrityError:
-                pass
         conn.commit()
 
 

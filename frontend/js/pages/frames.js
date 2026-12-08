@@ -7,7 +7,6 @@
     MF.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "frame_no"]);
     const sum = await MF.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
-    MF.renderStreamStrip(document.getElementById("stream-strip"), sum);
   }
   function bind() {
     MF.wireChrome();
