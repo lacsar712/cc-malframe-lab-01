@@ -25,7 +25,7 @@ def seed_data() -> None:
         ts = now_iso()
         conn.execute(
             "INSERT INTO sample_inbound(sample_tag, blob_kind, size_bytes, fixture_path, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            ["SMP-DRAFT", "原始流", 128.0, str(FIXTURES / "good_frame.bin"), "草稿", "seed-good", "seeder", ts, ts],
+            ["SMP-DRAFT", "原始流", 128.0, str(FIXTURES / "good_frame.bin"), "正式", "seed-good", "seeder", ts, ts],
         )
         conn.execute(
             "INSERT INTO sample_inbound(sample_tag, blob_kind, size_bytes, fixture_path, status, note, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",

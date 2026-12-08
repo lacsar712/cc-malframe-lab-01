@@ -7,6 +7,25 @@
     MF.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "job_no"]);
     const sum = await MF.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
+    MF.renderStreamStrip(document.getElementById("stream-strip"), sum);
+    renderReconcile(sum);
+  }
+  function renderReconcile(sum) {
+    const box = document.getElementById("inflate-reconcile");
+    if (!box || !sum) return;
+    const dec = sum.decompressible || { count: 0, jobs: [] };
+    const sh = sum.shadow_blocked || { count: 0, jobs: [] };
+    let html = '<div class="chip ok">可解压齐套 ' + dec.count + "</div> ";
+    html += '<div class="chip ' + (sh.count ? "warn" : "ok") + '">影子阻断 ' + sh.count + "</div>";
+    if (dec.jobs && dec.jobs.length) {
+      html += '<p class="muted">齐套灯(只认正帧集合):</p><ul>' +
+        dec.jobs.slice(0, 8).map(j => "<li>" + (j.job_no || "") + " · 帧 " + (j.frame_no || "") + "</li>").join("") + "</ul>";
+    }
+    if (sh.jobs && sh.jobs.length) {
+      html += '<p class="muted">影子入帧(不齐套,阻断):</p><ul>' +
+        sh.jobs.slice(0, 8).map(j => "<li>" + (j.job_no || "") + " · 帧 " + (j.frame_no || "") + " · " + (j.reason || "") + "</li>").join("") + "</ul>";
+    }
+    box.innerHTML = html;
   }
   function bind() {
     MF.wireChrome();
