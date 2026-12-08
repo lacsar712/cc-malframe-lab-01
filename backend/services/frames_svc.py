@@ -1,9 +1,20 @@
 # -*- coding: utf-8 -*-
 """畸形字节流对抗编解码台 · 魔数与帧解析。"""
 from __future__ import annotations
+import sqlite3
 from typing import Any
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services.stream_gate import (
+    BAD_STATUSES,
+    bad_head_rejects,
+    edge_lock,
+    formal_frame_keys,
+    sample_rows,
+    stream_switch_indicator,
+    verify_formal_edge,
+    write_txn,
+)
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -25,26 +36,59 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     for key in ['frame_no', 'sample_tag', 'magic_hex', 'payload_len']:
         if data.get(key) in (None, ""):
             raise ValueError(f"{key}不能为空")
-    if "magic_hex" in data and "magic_hex" != "fixture_path":
-        try:
-            if data["magic_hex"] not in ("", None):
-                data["magic_hex"] = float(data["magic_hex"])
-        except (TypeError, ValueError):
-            pass
-    data["created_at"] = now_iso()
-    data["updated_at"] = now_iso()
-    data["actor"] = actor or "system"
-    cols = ['frame_no', 'sample_tag', 'magic_hex', 'payload_len', 'status', 'note', 'actor', 'created_at', 'updated_at']
-    values = [data.get(c) for c in cols]
-    ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO frame_parse (" + ", ".join(cols) + ") VALUES (" + ph + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
-    audit("frame_parse", item_id, "create", "魔数与帧解析写入", actor)
+    frame_no = str(data["frame_no"]).strip()
+    sample_tag = str(data["sample_tag"]).strip()
+    magic_hex = str(data["magic_hex"]).strip().lower()
+    status = str(data["status"]).strip()
+    validate_status("frame_parse", status)
+    try:
+        payload_len = float(data["payload_len"])
+    except (TypeError, ValueError):
+        raise ValueError("payload_len须为数值")
+    ts = now_iso()
+    try:
+        # 串行:同一挂靠键两路并发抢入帧时强制排队,杜绝双写帧行
+        with edge_lock("frame:" + sample_tag):
+            with write_txn() as conn:
+                sample = conn.execute(
+                    "SELECT * FROM sample_inbound WHERE sample_tag=?", (sample_tag,)
+                ).fetchone()
+                if not sample:
+                    raise ValueError(f"样本主档不存在:{sample_tag}(帧挂靠边须联查样本主档)")
+                if sample["status"] in BAD_STATUSES:
+                    raise ValueError(
+                        f"坏头拒入帧:样本{sample_tag}为{sample['status']},坏魔数字节流不得写入正式帧解析")
+                if conn.execute("SELECT 1 FROM frame_parse WHERE frame_no=?", (frame_no,)).fetchone():
+                    raise ValueError(f"帧单号撞键:{frame_no}已存在")
+                formal = conn.execute(
+                    "SELECT frame_no FROM frame_parse WHERE sample_tag=? AND status='正式'", (sample_tag,)
+                ).fetchone()
+                if formal and status == "正式":
+                    raise ValueError(f"样本{sample_tag}已挂正式帧边{formal['frame_no']},拒绝双写帧行")
+                if status == "正式":
+                    err = verify_formal_edge(dict(sample), magic_hex)
+                    if err:
+                        raise ValueError(err)
+                cur = conn.execute(
+                    "INSERT INTO frame_parse(frame_no, sample_tag, magic_hex, payload_len, status, note, actor, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    (frame_no, sample_tag, magic_hex, payload_len, status,
+                     str(data.get("note") or ""), actor or "system", ts, ts),
+                )
+                item_id = int(cur.lastrowid)
+                if status == "正式":
+                    # 账实同源:正帧落边与样本主档升正同事务
+                    conn.execute(
+                        "UPDATE sample_inbound SET status='正式', updated_at=? WHERE sample_tag=?",
+                        (ts, sample_tag),
+                    )
+    except ValueError as e:
+        audit("frame_parse", 0, "reject", str(e), actor)
+        raise
+    except sqlite3.IntegrityError as e:
+        audit("frame_parse", 0, "reject", "撞键:" + str(e), actor)
+        raise ValueError(f"帧写入撞键:{e}")
+    audit("frame_parse", item_id, "create", "魔数与帧解析写入 status=" + status, actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -58,12 +102,52 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+    sample_tag = str(old.get("sample_tag"))
+    try:
+        with edge_lock("frame:" + sample_tag):
+            with write_txn() as conn:
+                if status == "正式":
+                    sample = conn.execute(
+                        "SELECT * FROM sample_inbound WHERE sample_tag=?", (sample_tag,)
+                    ).fetchone()
+                    if not sample:
+                        raise ValueError(f"样本主档不存在:{sample_tag}")
+                    if sample["status"] in BAD_STATUSES:
+                        raise ValueError(f"坏头样本{sample_tag}为{sample['status']},不得升正")
+                    other = conn.execute(
+                        "SELECT frame_no FROM frame_parse WHERE sample_tag=? AND status='正式' AND id<>?",
+                        (sample_tag, item_id),
+                    ).fetchone()
+                    if other:
+                        raise ValueError(f"样本{sample_tag}已挂正式帧边{other['frame_no']},拒绝双写帧行")
+                    err = verify_formal_edge(dict(sample), str(old.get("magic_hex") or ""))
+                    if err:
+                        raise ValueError(err)
+                    conn.execute(
+                        "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
+                        (status, now_iso(), item_id),
+                    )
+                    conn.execute(
+                        "UPDATE sample_inbound SET status='正式', updated_at=? WHERE sample_tag=?",
+                        (now_iso(), sample_tag),
+                    )
+                elif old.get("status") == "正式":
+                    conn.execute(
+                        "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
+                        (status, now_iso(), item_id),
+                    )
+                    conn.execute(
+                        "UPDATE sample_inbound SET status='试解', updated_at=? WHERE sample_tag=? AND status='正式'",
+                        (now_iso(), sample_tag),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
+                        (status, now_iso(), item_id),
+                    )
+    except ValueError as e:
+        audit("frame_parse", item_id, "reject", str(e), actor)
+        raise
     audit("frame_parse", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -77,7 +161,19 @@ def summarize() -> dict[str, Any]:
     for r in rows:
         st = str(r.get("status") or "未知")
         by[st] = by.get(st, 0) + 1
-    return {"title": "魔数与帧解析", "total": len(rows), "by_status": by}
+    formal = formal_frame_keys()
+    torn = [str(r.get("frame_no")) for r in rows
+            if str(r.get("status")) == "正式" and str(r.get("frame_no")) not in formal]
+    srows = sample_rows(500)
+    return {
+        "title": "魔数与帧解析",
+        "total": len(rows),
+        "by_status": by,
+        "formal_count": len(formal),
+        "torn_formal_edges": torn,
+        "bad_head_rejects": bad_head_rejects(srows),
+        "stream_switch": stream_switch_indicator(srows),
+    }
 
 
 def page_bundle() -> dict[str, Any]:

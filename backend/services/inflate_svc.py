@@ -1,9 +1,19 @@
 # -*- coding: utf-8 -*-
 """畸形字节流对抗编解码台 · 压缩层解压。"""
 from __future__ import annotations
+import sqlite3
 from typing import Any
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services.stream_gate import (
+    BAD_STATUSES,
+    bad_head_rejects,
+    edge_lock,
+    formal_frame_keys,
+    sample_rows,
+    stream_switch_indicator,
+    write_txn,
+)
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -25,26 +35,47 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     for key in ['job_no', 'frame_no', 'algo', 'ratio']:
         if data.get(key) in (None, ""):
             raise ValueError(f"{key}不能为空")
-    if "algo" in data and "algo" != "fixture_path":
-        try:
-            if data["algo"] not in ("", None):
-                data["algo"] = float(data["algo"])
-        except (TypeError, ValueError):
-            pass
-    data["created_at"] = now_iso()
-    data["updated_at"] = now_iso()
-    data["actor"] = actor or "system"
-    cols = ['job_no', 'frame_no', 'algo', 'ratio', 'status', 'note', 'actor', 'created_at', 'updated_at']
-    values = [data.get(c) for c in cols]
-    ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO inflate_job (" + ", ".join(cols) + ") VALUES (" + ph + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
-    audit("inflate_job", item_id, "create", "压缩层解压写入", actor)
+    job_no = str(data["job_no"]).strip()
+    frame_no = str(data["frame_no"]).strip()
+    algo = str(data["algo"]).strip()
+    status = str(data["status"]).strip()
+    validate_status("inflate_job", status)
+    try:
+        ratio = float(data["ratio"])
+    except (TypeError, ValueError):
+        raise ValueError("ratio须为数值")
+    ts = now_iso()
+    try:
+        # 解压写口同拒:只认正帧集合,影子入帧不得当正式边
+        with edge_lock("inflate:" + frame_no):
+            with write_txn() as conn:
+                fr = conn.execute(
+                    "SELECT f.frame_no AS frame_no, f.status AS frame_status, s.status AS sample_status"
+                    " FROM frame_parse f JOIN sample_inbound s ON s.sample_tag = f.sample_tag"
+                    " WHERE f.frame_no = ?",
+                    (frame_no,),
+                ).fetchone()
+                if not fr:
+                    raise ValueError(f"帧边不存在:{frame_no}(解压单须挂靠正式帧边)")
+                if fr["frame_status"] != "正式" or fr["sample_status"] in BAD_STATUSES:
+                    raise ValueError(
+                        f"影子入帧不得挂靠解压:帧{frame_no}状态={fr['frame_status']},样本状态={fr['sample_status']}")
+                if conn.execute("SELECT 1 FROM inflate_job WHERE job_no=?", (job_no,)).fetchone():
+                    raise ValueError(f"解压单号撞键:{job_no}已存在")
+                cur = conn.execute(
+                    "INSERT INTO inflate_job(job_no, frame_no, algo, ratio, status, note, actor, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    (job_no, frame_no, algo, ratio, status,
+                     str(data.get("note") or ""), actor or "system", ts, ts),
+                )
+                item_id = int(cur.lastrowid)
+    except ValueError as e:
+        audit("inflate_job", 0, "reject", str(e), actor)
+        raise
+    except sqlite3.IntegrityError as e:
+        audit("inflate_job", 0, "reject", "撞键:" + str(e), actor)
+        raise ValueError(f"解压写入撞键:{e}")
+    audit("inflate_job", item_id, "create", "压缩层解压写入 status=" + status, actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -72,12 +103,33 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
 
 
 def summarize() -> dict[str, Any]:
+    """解压进度策略区对账:可解压齐套只数正帧集合,影子入帧一律阻断,不留假绿。"""
     rows = list_items(500)
     by: dict[str, int] = {}
     for r in rows:
         st = str(r.get("status") or "未知")
         by[st] = by.get(st, 0) + 1
-    return {"title": "压缩层解压", "total": len(rows), "by_status": by}
+    formal = formal_frame_keys()
+    decomp: list[dict[str, Any]] = []
+    shadow: list[dict[str, Any]] = []
+    for r in rows:
+        entry = {"job_no": r.get("job_no"), "frame_no": r.get("frame_no")}
+        if str(r.get("frame_no")) in formal:
+            decomp.append(entry)
+        else:
+            entry["reason"] = "影子入帧:不在正帧集合,对账阻断"
+            shadow.append(entry)
+    srows = sample_rows(500)
+    return {
+        "title": "压缩层解压",
+        "total": len(rows),
+        "by_status": by,
+        "decompressible": {"count": len(decomp), "jobs": decomp},
+        "shadow_blocked": {"count": len(shadow), "jobs": shadow},
+        "formal_frame_count": len(formal),
+        "bad_head_rejects": bad_head_rejects(srows),
+        "stream_switch": stream_switch_indicator(srows),
+    }
 
 
 def page_bundle() -> dict[str, Any]:
