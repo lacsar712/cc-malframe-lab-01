@@ -2,9 +2,8 @@
 """畸形字节流对抗编解码台 · 魔数与帧解析。"""
 from __future__ import annotations
 from typing import Any
-from db import audit, connect, now_iso, write_txn
+from db import audit, connect, now_iso
 from services.policy import validate_status
-from services.stream_gate import BAD_STATUS, FORMAL_STATUS, guard_note
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -17,21 +16,6 @@ def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute("SELECT * FROM frame_parse WHERE id=?", (item_id,)).fetchone()
     return dict(r) if r else None
-
-
-def _sample_head(conn, sample_tag: str) -> dict[str, Any]:
-    head = conn.execute(
-        "SELECT * FROM sample_inbound WHERE sample_tag=? ORDER BY id DESC LIMIT 1",
-        (sample_tag,),
-    ).fetchone()
-    if not head:
-        raise ValueError("帧边不存在|影子入帧：样本未入库 " + str(sample_tag))
-    head = dict(head)
-    if str(head.get("status") or "") in BAD_STATUS:
-        raise ValueError(
-            "坏头拒入帧：" + guard_note(str(head.get("note") or ""), "样本头为" + str(head.get("status")))
-        )
-    return head
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -50,36 +34,20 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
-    status = str(data.get("status") or "")
     cols = ['frame_no', 'sample_tag', 'magic_hex', 'payload_len', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
-    with write_txn() as conn:
-        head = _sample_head(conn, str(data.get("sample_tag")))
-        # 同一样本只允许一条正式帧：串行事务内先到先得，后到者拒绝。
-        if status == FORMAL_STATUS:
-            seat = conn.execute(
-                "SELECT id FROM frame_parse WHERE sample_tag=? AND status=?",
-                (data.get("sample_tag"), FORMAL_STATUS),
-            ).fetchone()
-            if seat:
-                raise ValueError("正帧边已占用|重复正式帧：样本 " + str(data.get("sample_tag")))
+    with connect() as conn:
         cur = conn.execute(
             "INSERT INTO frame_parse (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
+        conn.commit()
         item_id = int(cur.lastrowid)
-        # 升正同一事务：样本主档随正帧升为正式；坏头样本禁止升正。
-        if status == FORMAL_STATUS and str(head.get("status") or "") != FORMAL_STATUS:
-            conn.execute(
-                "UPDATE sample_inbound SET status=?, updated_at=? WHERE id=?",
-                (FORMAL_STATUS, data["created_at"], head["id"]),
-            )
-        row = conn.execute("SELECT * FROM frame_parse WHERE id=?", (item_id,)).fetchone()
-    item = dict(row) if row else None
+    audit("frame_parse", item_id, "create", "魔数与帧解析写入", actor)
+    item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
-    audit("frame_parse", item_id, "create", "魔数与帧解析写入", actor)
     return item
 
 
@@ -87,58 +55,20 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("frame_parse", status)
-    with write_txn() as conn:
-        old = conn.execute("SELECT * FROM frame_parse WHERE id=?", (item_id,)).fetchone()
-        if not old:
-            raise ValueError("记录不存在")
-        old = dict(old)
-        head = _sample_head(conn, str(old.get("sample_tag")))
-        if status == FORMAL_STATUS and str(head.get("status") or "") != FORMAL_STATUS:
-            seat = conn.execute(
-                "SELECT id FROM frame_parse WHERE sample_tag=? AND status=? AND id!=?",
-                (old.get("sample_tag"), FORMAL_STATUS, item_id),
-            ).fetchone()
-            if seat:
-                raise ValueError("正帧边已占用|重复正式帧：样本 " + str(old.get("sample_tag")))
-            conn.execute(
-                "UPDATE sample_inbound SET status=?, updated_at=? WHERE id=?",
-                (FORMAL_STATUS, now_iso(), head["id"]),
-            )
-        if str(old.get("status")) == FORMAL_STATUS and status != FORMAL_STATUS:
-            # 正帧熄灯时样本同步退正，避免正样无正帧的撕裂。
-            if str(head.get("status") or "") == FORMAL_STATUS:
-                conn.execute(
-                    "UPDATE sample_inbound SET status=?, updated_at=? WHERE id=?",
-                    ("试解", now_iso(), head["id"]),
-                )
+    old = get_item(item_id)
+    if not old:
+        raise ValueError("记录不存在")
+    with connect() as conn:
         conn.execute(
             "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        row = conn.execute("SELECT * FROM frame_parse WHERE id=?", (item_id,)).fetchone()
-    item = dict(row) if row else None
+        conn.commit()
+    audit("frame_parse", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+    item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
-    audit("frame_parse", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     return item
-
-
-def cascade_sample_bad(sample_tag: str, note: str, actor: str) -> None:
-    """样本转坏头时，本样本的正式帧一并熄灯，边键留失败标记。"""
-    with write_txn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM frame_parse WHERE sample_tag=? AND status!=?",
-            (sample_tag, "失败"),
-        ).fetchall()
-        ids = [int(r["id"]) for r in rows]
-        for fid in ids:
-            conn.execute(
-                "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
-                ("失败", now_iso(), fid),
-            )
-    for fid in ids:
-        audit("frame_parse", fid, "cascade", "样本转坏头·帧边熄灯：" + note, actor)
-
 
 
 def summarize() -> dict[str, Any]:

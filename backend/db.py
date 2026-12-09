@@ -2,7 +2,6 @@
 from __future__ import annotations
 import os
 import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -121,46 +120,14 @@ def now_iso() -> str:
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+    conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
-
-
-@contextmanager
-def write_txn():
-    """串行写事务：BEGIN IMMEDIATE 让并发写口互斥，读-改-写不会双写。"""
-    conn = connect()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        yield conn
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        raise
-    finally:
-        conn.close()
 
 
 def ensure_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
-        # 旧库若已存在同键双正式帧，先降级为失败再建唯一索引，保证升正唯一性可落地。
-        try:
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS ux_frame_formal ON frame_parse(sample_tag) WHERE status='正式'"
-            )
-        except sqlite3.IntegrityError:
-            conn.execute(
-                "UPDATE frame_parse SET status='失败' WHERE id IN ("
-                "SELECT id FROM frame_parse WHERE status='正式' AND id NOT IN ("
-                "SELECT MIN(id) FROM frame_parse WHERE status='正式' GROUP BY sample_tag))"
-            )
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS ux_frame_formal ON frame_parse(sample_tag) WHERE status='正式'"
-            )
         conn.commit()
 
 
