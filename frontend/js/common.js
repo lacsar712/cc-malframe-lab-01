@@ -67,27 +67,6 @@ window.MF = {
       '<div class="chip ' + (c.ok ? "ok" : "warn") + '">' + c.title + ": " + (c.ok ? "可继续" : "阻断") + '</div> <span class="muted">' + c.detail + "</span><br/>"
     ).join("");
   },
-  renderStreamStrip(el, summary) {
-    if (!el || !summary) return;
-    const parts = [];
-    const formal = summary.formal_frame_count != null ? summary.formal_frame_count : summary.formal_count;
-    parts.push('<span class="chip ok">正帧计数 ' + (formal == null ? 0 : formal) + "</span>");
-    const sw = summary.stream_switch || {};
-    parts.push('<span class="chip">切流指示 ' + (sw.last || "空") + " · 切换" + (sw.switches == null ? 0 : sw.switches) +
-      "次 · 正" + (sw.good || 0) + "/坏" + (sw.bad || 0) + "</span>");
-    const rejects = summary.bad_head_rejects || [];
-    parts.push(rejects.length
-      ? '<span class="chip warn">坏头拒因 ' + rejects.length + "</span>"
-      : '<span class="chip ok">坏头拒因 0</span>');
-    if (summary.decompressible) parts.push('<span class="chip ok">可解压齐套 ' + summary.decompressible.count + "</span>");
-    if (summary.shadow_blocked) parts.push('<span class="chip ' + (summary.shadow_blocked.count ? "warn" : "ok") + '">影子阻断 ' + summary.shadow_blocked.count + "</span>");
-    if (summary.torn_formal_edges) parts.push('<span class="chip ' + (summary.torn_formal_edges.length ? "warn" : "ok") + '">撕裂边 ' + summary.torn_formal_edges.length + "</span>");
-    let html = parts.join(" ");
-    if (rejects.length) {
-      html += "<ul>" + rejects.slice(0, 6).map(r => "<li>" + (r.sample_tag || "") + " · " + (r.reason || "") + "</li>").join("") + "</ul>";
-    }
-    el.innerHTML = html;
-  },
   async get(url) {
     const r = await fetch(url, { credentials: "same-origin", headers: this.headers() });
     if (r.status === 401) { this.setToken(""); location.href = "/login"; throw new Error("未登录"); }

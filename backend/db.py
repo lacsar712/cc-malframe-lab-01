@@ -2,8 +2,6 @@
 from __future__ import annotations
 import os
 import sqlite3
-import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -124,45 +122,19 @@ def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
-
-
-# 边键唯一性兜底:帧单号/样本标号主键不撞(旧库若已有重复键则跳过,由串行锁+事务兜底)
-INDEXES = (
-    "CREATE UNIQUE INDEX IF NOT EXISTS ux_sample_inbound_tag ON sample_inbound(sample_tag)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS ux_frame_parse_frame_no ON frame_parse(frame_no)",
-)
 
 
 def ensure_db() -> None:
     with connect() as conn:
-        # WAL:读写不互堵,写口串行由流闸全局锁兜底,避免并发压测下 database is locked
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA)
-        for sql in INDEXES:
-            try:
-                conn.execute(sql)
-            except sqlite3.IntegrityError:
-                pass
         conn.commit()
 
 
 def audit(table: str, row_id: int, action: str, detail: str, actor: str) -> None:
-    # 审计属旁路记账:并发写口下偶发抢锁不得反过来中断主写/拒因,吞掉重试后放弃
-    last = None
-    for attempt in range(3):
-        try:
-            with connect() as conn:
-                conn.execute(
-                    "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
-                    (table, row_id, action, detail, actor, now_iso()),
-                )
-                conn.commit()
-            return
-        except sqlite3.OperationalError as exc:
-            last = exc
-            time.sleep(0.05 * (attempt + 1))
-    print("audit skipped:", last, file=sys.stderr)
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
+            (table, row_id, action, detail, actor, now_iso()),
+        )
+        conn.commit()
