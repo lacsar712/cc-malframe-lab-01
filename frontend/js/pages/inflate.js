@@ -4,9 +4,20 @@
   const title = "压缩层解压";
   async function refresh() {
     const rows = await MF.get(api);
-    MF.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "job_no"]);
+    const items = rows.items || [];
+    // 解压进度策略灯：幽灵帧/影子入帧一律红，绝不可解压假绿。
+    MF.renderTable(document.getElementById("data-table"), items, ["id", "status", "job_no", "gate"]);
     const sum = await MF.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
+    const gv = await MF.get(api + "/gate");
+    MF.renderGatePanel(document.getElementById("gate-box"), gv, { lamps: gv.job_lamps });
+    const ghost = document.getElementById("ghost-box");
+    if (ghost) {
+      ghost.innerHTML = (gv.ghost_jobs || []).map((g) =>
+        '<div><span class="chip warn">坏头拒因 · 假绿拦截</span> ' + MF.esc(g.job_no) +
+        ' → ' + MF.esc(g.frame_no) + ' <span class="reject-reason">' + MF.esc(g.reason) + "</span></div>"
+      ).join("") || '<span class="chip ok">无幽灵解压单</span>';
+    }
   }
   function bind() {
     MF.wireChrome();
@@ -29,6 +40,8 @@
         const out = await MF.get("/api/gate/snapshot?ref=" + encodeURIComponent(ref));
         document.getElementById("cross-out").textContent = JSON.stringify(out, null, 2);
         MF.renderReadiness(document.getElementById("readiness-box"), out.readiness);
+        MF.renderGatePanel(document.getElementById("gate-box"), out.reconcile,
+          { lamps: (out.reconcile && out.reconcile.job_lamps) || [] });
       } catch (ex) { MF.flash(ex, true); }
     };
 

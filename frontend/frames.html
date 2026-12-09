@@ -34,6 +34,23 @@
       </form>
     </section>
     <section class="card">
+      <h2>坏头门闩 · 帧详情现行灯与正帧计数</h2>
+      <p class="muted">坏魔数字节流不得写入正式帧；坏头拒因与正帧徽互斥。影子帧在此显红。</p>
+      <div id="gate-box"></div>
+      <h3 class="muted">影子入帧（坏头键却挂帧）</h3>
+      <div id="shadow-box"></div>
+    </section>
+    <section class="card">
+      <h2>切流压测 · 第二目标</h2>
+      <p class="muted">连续零失败 · 主键不撞 · 重载不吞单。功能过切流不过不算完成。</p>
+      <div class="row">
+        <label>并发路数<input id="cutover-workers" type="number" value="8" min="2" max="32" data-write-only /></label>
+        <button type="button" id="btn-cutover" data-write-only>发起切流轮</button>
+      </div>
+      <div id="cutover-box" style="margin:10px 0"></div>
+      <pre id="cutover-out" class="mono"></pre>
+    </section>
+    <section class="card">
       <h2>工序汇总</h2>
       <pre id="summary-box" class="mono"></pre>
     </section>

@@ -2,7 +2,8 @@
 """畸形字节流对抗编解码台 · 归档展开。"""
 from __future__ import annotations
 from typing import Any
-from db import audit, connect, now_iso
+from db import audit, begin_immediate, connect, now_iso, rollback_safe
+from services.gate_policy import GateError, assert_archive_admission
 from services.policy import validate_status
 
 
@@ -37,14 +38,22 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['arc_no', 'job_no', 'inner_count', 'depth', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    conn = connect()
+    try:
+        begin_immediate(conn)
+        assert_archive_admission(conn, str(data["job_no"]))
         cur = conn.execute(
             "INSERT INTO archive_expand (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
         conn.commit()
         item_id = int(cur.lastrowid)
-    audit("archive_expand", item_id, "create", "归档展开写入", actor)
+    except Exception:
+        rollback_safe(conn)
+        raise
+    finally:
+        conn.close()
+    audit("archive_expand", item_id, "create", "门闩放行归档展开写入", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")

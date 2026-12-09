@@ -4,9 +4,13 @@
   const title = "样本入库";
   async function refresh() {
     const rows = await MF.get(api);
-    MF.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "sample_tag"]);
+    const items = rows.items || [];
+    // 入库列表徽标：同一键只亮一套灯（坏头拒因红 / 可推进绿），并附拒因。
+    MF.renderTable(document.getElementById("data-table"), items, ["id", "status", "sample_tag", "gate"]);
     const sum = await MF.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
+    const gv = await MF.get(api + "/gate");
+    MF.renderGatePanel(document.getElementById("gate-box"), gv, { lamps: gv.lamps });
   }
   function bind() {
     MF.wireChrome();
@@ -29,6 +33,8 @@
         const out = await MF.get("/api/gate/snapshot?ref=" + encodeURIComponent(ref));
         document.getElementById("cross-out").textContent = JSON.stringify(out, null, 2);
         MF.renderReadiness(document.getElementById("readiness-box"), out.readiness);
+        MF.renderGatePanel(document.getElementById("gate-box"), out.gate,
+          { lamps: (out.gate.checks || []).map((c) => ({ sample_tag: c.title, lamp: c.lamp, reason: c.reason, advanceable: c.advanceable })) });
       } catch (ex) { MF.flash(ex, true); }
     };
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 from importlib import import_module
 from pathlib import Path
 import os
@@ -127,6 +128,28 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             return json_bytes({"error": "未登录"}, 401) + (None, None, None)
         payload = body or {}
         return json_bytes(gate.run_probe(str(payload.get("hex") or ""), str(payload.get("expect") or ""))) + (None, None, None)
+    if method == "GET" and path == "/api/gate/reconcile":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.gate_reconcile()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/cutover":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.cutover_bundle()) + (None, None, None) if hasattr(gate, "cutover_bundle") else json_bytes({"error": "no cutover"}, 404) + (None, None, None)
+    if method == "POST" and path == "/api/gate/cutover":
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        try:
+            workers = int((body or {}).get("workers") or 8)
+        except (TypeError, ValueError):
+            workers = 8
+        return json_bytes(gate.gate_cutover(max(2, min(workers, 32)))) + (None, None, None)
 
     if path.startswith("/api/codec/") and method == "POST":
         try:
@@ -179,6 +202,15 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                 return json_bytes({"error": "未登录"}, 401) + (None, None, None)
             svc = import_module(f"services.{modname}")
             return json_bytes(svc.summarize()) + (None, None, None)
+        if path == base + "/gate" and method == "GET":
+            try:
+                require_login(req)
+            except PermissionError:
+                return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+            svc = import_module(f"services.{modname}")
+            if not hasattr(svc, "gate_view"):
+                return json_bytes({"error": "no gate view"}, 404) + (None, None, None)
+            return json_bytes(svc.gate_view()) + (None, None, None)
         if path == base and method == "POST":
             try:
                 u = require_write(req)
@@ -188,7 +220,11 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             try:
                 item = svc.create_item(body or {}, u["username"])
             except ValueError as e:
-                return json_bytes({"error": str(e)}, 400) + (None, None, None)
+                from services.gate_policy import GateError
+                status = e.http_status if isinstance(e, GateError) else 400
+                return json_bytes({"error": str(e), "reason": str(e)}, status) + (None, None, None)
+            except sqlite3.IntegrityError as e:
+                return json_bytes({"error": "唯一约束冲突，串行驳回：" + str(e), "reason": str(e)}, 409) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
         if path.startswith(base + "/") and path.endswith("/status") and method == "POST":
             try:
@@ -204,7 +240,11 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             try:
                 item = svc.update_status(item_id, str((body or {}).get("status") or ""), u["username"])
             except ValueError as e:
-                return json_bytes({"error": str(e)}, 400) + (None, None, None)
+                from services.gate_policy import GateError
+                status = e.http_status if isinstance(e, GateError) else 400
+                return json_bytes({"error": str(e), "reason": str(e)}, status) + (None, None, None)
+            except sqlite3.IntegrityError as e:
+                return json_bytes({"error": "唯一约束冲突，串行驳回：" + str(e), "reason": str(e)}, 409) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
 
     return 404, b"not found", "text/plain", None, None, None

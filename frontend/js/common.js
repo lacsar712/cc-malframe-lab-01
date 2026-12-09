@@ -33,6 +33,45 @@ window.MF = {
     if (["正式", "已签发", "已完成"].some((x) => s.includes(x))) return '<span class="chip ok">' + s + "</span>";
     return '<span class="chip">' + s + "</span>";
   },
+  // 现行口径唯一灯语：坏头拒因（红·带拒因·不可推进）与可推进（绿）互斥，同键只亮一套。
+  gateChip(gate) {
+    if (!gate) return '<span class="chip muted">未判</span>';
+    if (gate.lamp === "reject") {
+      return '<span class="chip warn gate-reject" title="' + this.esc(gate.reason || "") + '">坏头拒因 · 不可推进</span>';
+    }
+    return '<span class="chip ok gate-advance">可推进现行</span>';
+  },
+  gateReason(gate) {
+    if (gate && gate.lamp === "reject") return '<span class="muted reject-reason">' + this.esc(gate.reason || "") + "</span>";
+    return '<span class="muted">门闩放行：MF01 帧解析通过</span>';
+  },
+  esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  },
+  // 三面共用的门闩面板：坏头拒因、正帧计数、切流指示分区呈现。
+  renderGatePanel(el, gate, opts) {
+    if (!el || !gate) return;
+    opts = opts || {};
+    const c = gate.counts || {};
+    const rows = (opts.lamps || []).map((g) =>
+      "<tr><td>" + this.esc(g.sample_tag || g.job_no || g.frame_no || "") + "</td>" +
+      "<td>" + this.gateChip(g) + "</td>" +
+      '<td class="reason-cell">' + (g.lamp === "reject" ? this.esc(g.reason || "") : '<span class="muted">可推进</span>') + "</td></tr>"
+    ).join("");
+    const mm = (gate.mismatches || []).map((m) => "<li>" + this.esc(m) + "</li>").join("");
+    el.innerHTML =
+      '<div class="gate-counts">' +
+      '<span class="chip warn">坏头拒因 ' + (c.samples_reject != null ? c.samples_reject : "") + "</span>" +
+      '<span class="chip ok">可推进 ' + (c.samples_advance != null ? c.samples_advance : "") + "</span>" +
+      '<span class="chip">正帧计数 ' + (c.frames_formal != null ? c.frames_formal : "") + "/" + (c.frames_total != null ? c.frames_total : "") + "</span>" +
+      '<span class="chip ' + (gate.consistent ? "ok" : "warn") + '">对账' + (gate.consistent ? "齐套" : "撕裂") + "</span>" +
+      (c.inflate_ghost != null ? '<span class="chip ' + (c.inflate_ghost ? "warn" : "ok") + '">解压假绿 ' + c.inflate_ghost + "</span>" : "") +
+      (c.frames_shadow != null ? '<span class="chip ' + (c.frames_shadow ? "warn" : "ok") + '">影子帧 ' + c.frames_shadow + "</span>" : "") +
+      "</div>" +
+      (rows ? '<table class="gate-table"><thead><tr><th>键</th><th>现行灯（唯一）</th><th>拒因/口径</th></tr></thead><tbody>' + rows + "</tbody></table>" : "") +
+      (mm ? '<div class="chip warn">账实撕裂</div><ul class="reject-reason">' + mm + "</ul>" : '');
+  },
   async boot(title) {
     this.wireChrome();
     let me = null;
@@ -92,9 +131,10 @@ window.MF = {
     if (!el) return;
     if (!rows || !rows.length) { el.innerHTML = "<p class=\"muted\">暂无数据</p>"; return; }
     const keys = prefer && prefer.length ? [...new Set([...prefer, ...Object.keys(rows[0])])] : Object.keys(rows[0]);
-    el.innerHTML = "<table><thead><tr>" + keys.map(k => "<th>" + k + "</th>").join("") + "</tr></thead><tbody>" +
+    el.innerHTML = "<table><thead><tr>" + keys.map(k => "<th>" + (k === "gate" ? "门闩现行灯" : k) + "</th>").join("") + "</tr></thead><tbody>" +
       rows.map(r => "<tr>" + keys.map(k => {
         if (k === "status") return "<td>" + MF.chipForStatus(r[k]) + "</td>";
+        if (k === "gate") return "<td>" + (r[k] ? MF.gateChip(r[k]) + "<br/>" + MF.gateReason(r[k]) : '<span class="muted">—</span>') + "</td>";
         return "<td>" + (r[k] ?? "") + "</td>";
       }).join("") + "</tr>").join("") + "</tbody></table>";
   },

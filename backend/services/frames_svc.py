@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """畸形字节流对抗编解码台 · 魔数与帧解析。"""
 from __future__ import annotations
+import sqlite3
 from typing import Any
-from db import audit, connect, now_iso
+from db import audit, begin_immediate, connect, metric_bump, now_iso, rollback_safe
+from services.gate_policy import FORMAL_STATUS, GateError, assert_frame_admission, reconcile
 from services.policy import validate_status
 
 
@@ -20,31 +22,56 @@ def get_item(item_id: int) -> dict[str, Any] | None:
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
-    data.setdefault("status", "草稿")
     data.setdefault("note", "")
     for key in ['frame_no', 'sample_tag', 'magic_hex', 'payload_len']:
         if data.get(key) in (None, ""):
             raise ValueError(f"{key}不能为空")
-    if "magic_hex" in data and "magic_hex" != "fixture_path":
-        try:
-            if data["magic_hex"] not in ("", None):
-                data["magic_hex"] = float(data["magic_hex"])
-        except (TypeError, ValueError):
-            pass
+    # 魔数是十六进制标识，保留文本；拒绝任何数字型伪造/抹写。
+    data["magic_hex"] = str(data["magic_hex"]).strip().lower()
+    if data["magic_hex"] != "4d463031":
+        raise GateError("魔数与台内标准帧头MF01不符，拒绝入帧：" + data["magic_hex"])
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
     cols = ['frame_no', 'sample_tag', 'magic_hex', 'payload_len', 'status', 'note', 'actor', 'created_at', 'updated_at']
-    values = [data.get(c) for c in cols]
-    ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO frame_parse (" + ", ".join(cols) + ") VALUES (" + ph + ")",
-            values,
-        )
-        conn.commit()
+    conn = connect()
+    try:
+        # 抢库级写锁：两路并发入帧在此排队，门闩+唯一索引共同保证只落一行。
+        begin_immediate(conn)
+        sample, gate = assert_frame_admission(conn, data["sample_tag"], data["magic_hex"])
+        try:
+            payload_len = int(float(data["payload_len"]))
+        except (TypeError, ValueError):
+            raise ValueError("payload_len必须为整数")
+        # 实测帧头负载长度为准，防止声明长度与试档撕裂。
+        if gate.get("payload_len") is not None and payload_len != int(gate["payload_len"]):
+            raise GateError(
+                "声明负载长度%s与试档实测%s不符，拒绝入帧" % (payload_len, gate["payload_len"]),
+                face=gate,
+            )
+        # 门闩放行后唯一现行口径：写入即正帧，坏头徽与正帧徽禁并写。
+        data["status"] = FORMAL_STATUS
+        values = [data.get(c) for c in cols]
+        ph = ", ".join("?" for _ in cols)
+        try:
+            cur = conn.execute(
+                "INSERT INTO frame_parse (" + ", ".join(cols) + ") VALUES (" + ph + ")",
+                values,
+            )
+        except sqlite3.IntegrityError as exc:
+            rollback_safe(conn)
+            metric_bump("frame_race_conflict")
+            raise GateError("并发抢入帧被唯一约束串行驳回：" + str(exc), http_status=409, face=gate)
         item_id = int(cur.lastrowid)
-    audit("frame_parse", item_id, "create", "魔数与帧解析写入", actor)
+        conn.commit()
+    except Exception:
+        rollback_safe(conn)
+        raise
+    finally:
+        conn.close()
+    metric_bump("frame_admitted")
+    metric_bump("frame_total")
+    audit("frame_parse", item_id, "create", "门闩放行正式帧写入：" + data["sample_tag"], actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -58,12 +85,28 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
+    # 坏头键上的帧禁止被人工改回可推进态。
+    if status == FORMAL_STATUS:
+        with connect() as check:
+            from services.gate_policy import get_sample, sample_gate
+            sample = get_sample(check, str(old.get("sample_tag") or ""))
+            if sample:
+                gate = sample_gate(sample)
+                if gate["lamp"] != "advance":
+                    raise GateError("坏头键禁止升正：" + gate["reason"], face=gate)
+    conn = connect()
+    try:
+        begin_immediate(conn)
         conn.execute(
             "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
         conn.commit()
+    except Exception:
+        rollback_safe(conn)
+        raise
+    finally:
+        conn.close()
     audit("frame_parse", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -80,142 +123,71 @@ def summarize() -> dict[str, Any]:
     return {"title": "魔数与帧解析", "total": len(rows), "by_status": by}
 
 
+def gate_view() -> dict[str, Any]:
+    """帧详情面灯语：与入库列表、解压策略同源。"""
+    recon = reconcile()
+    return {
+        "title": "魔数与帧解析 · 坏头门闩",
+        "counts": recon["counts"],
+        "shadow_frames": recon["shadow_frames"],
+        "lamps": recon["lamps"],
+        "mismatches": recon["mismatches"],
+        "consistent": recon["consistent"],
+    }
+
+
 def page_bundle() -> dict[str, Any]:
     return {
         "service": "frames_svc",
         "title": "魔数与帧解析",
         "table": "frame_parse",
         "summary": summarize(),
-        "note": "魔数与帧解析写口服务本工序；下游联读走 mal_gate。",
+        "gate": gate_view(),
+        "note": "坏魔数字节流不得写入正式帧；写口走 gate_policy 串行门闩，下游联读走 mal_gate。",
         "key_field": "frame_no",
     }
 
 def fram_check_01() -> str:
-    """值班核对 1：魔数与帧解析与编解码链对照。"""
+    """值班核对 1：帧挂靠边键与样本主档账实对照。"""
     s = summarize()
-    return "魔数与帧解析|核对1|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    r = reconcile()
+    return "魔数与帧解析|核对1|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status")) + "|consistent=" + str(r["consistent"])
 
 def fram_check_02() -> str:
-    """值班核对 2：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对2|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    """值班核对 2：影子帧核对。"""
+    r = reconcile()
+    return "魔数与帧解析|核对2|shadow=" + str(r["counts"]["frames_shadow"]) + "|formal=" + str(r["counts"]["frames_formal"])
 
 def fram_check_03() -> str:
-    """值班核对 3：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对3|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    """值班核对 3：边键撕裂核对。"""
+    r = reconcile()
+    return "魔数与帧解析|核对3|mismatch=" + str(len(r["mismatches"])) + "|consistent=" + str(r["consistent"])
 
 def fram_check_04() -> str:
-    """值班核对 4：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对4|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    """值班核对 4：门闩三面灯语核对。"""
+    r = reconcile()
+    return "魔数与帧解析|核对4|reject=" + str(r["counts"]["samples_reject"]) + "|advance=" + str(r["counts"]["samples_advance"])
 
 def fram_check_05() -> str:
-    """值班核对 5：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对5|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    """值班核对 5：正帧计数核对。"""
+    r = reconcile()
+    return "魔数与帧解析|核对5|frames_total=" + str(r["counts"]["frames_total"]) + "|formal=" + str(r["counts"]["frames_formal"])
 
 def fram_check_06() -> str:
-    """值班核对 6：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对6|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    """值班核对 6：幽灵解压核对。"""
+    r = reconcile()
+    return "魔数与帧解析|核对6|ghost_jobs=" + str(r["counts"]["inflate_ghost"])
 
 def fram_check_07() -> str:
-    """值班核对 7：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对7|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    """值班核对 7：账实一致性核对。"""
+    r = reconcile()
+    return "魔数与帧解析|核对7|consistent=" + str(r["consistent"]) + "|mismatch=" + str(len(r["mismatches"]))
 
 def fram_check_08() -> str:
-    """值班核对 8：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对8|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_09() -> str:
-    """值班核对 9：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对9|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_10() -> str:
-    """值班核对 10：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对10|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_11() -> str:
-    """值班核对 11：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对11|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_12() -> str:
-    """值班核对 12：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对12|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_13() -> str:
-    """值班核对 13：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对13|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_14() -> str:
-    """值班核对 14：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对14|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_15() -> str:
-    """值班核对 15：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对15|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_16() -> str:
-    """值班核对 16：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对16|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_17() -> str:
-    """值班核对 17：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对17|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_18() -> str:
-    """值班核对 18：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对18|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_19() -> str:
-    """值班核对 19：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对19|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_20() -> str:
-    """值班核对 20：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对20|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_21() -> str:
-    """值班核对 21：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对21|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_22() -> str:
-    """值班核对 22：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对22|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_23() -> str:
-    """值班核对 23：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对23|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_24() -> str:
-    """值班核对 24：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对24|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
-
-def fram_check_25() -> str:
-    """值班核对 25：魔数与帧解析与编解码链对照。"""
-    s = summarize()
-    return "魔数与帧解析|核对25|total=" + str(s.get("total")) + "|by=" + str(s.get("by_status"))
+    """值班核对 8：拒因留痕核对。"""
+    r = reconcile()
+    return "魔数与帧解析|核对8|shadow=" + str(len(r["shadow_frames"])) + "|ghost=" + str(len(r["ghost_jobs"]))
 
 
 def fram_bundle() -> list[str]:
-    return [fn() for fn in [fram_check_01, fram_check_02, fram_check_03, fram_check_04, fram_check_05, fram_check_06, fram_check_07, fram_check_08, fram_check_09, fram_check_10, fram_check_11, fram_check_12, fram_check_13, fram_check_14, fram_check_15, fram_check_16, fram_check_17, fram_check_18, fram_check_19, fram_check_20, fram_check_21, fram_check_22, fram_check_23, fram_check_24, fram_check_25]]
-
+    return [fn() for fn in [fram_check_01, fram_check_02, fram_check_03, fram_check_04, fram_check_05, fram_check_06, fram_check_07, fram_check_08]]
