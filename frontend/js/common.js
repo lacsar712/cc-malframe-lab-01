@@ -67,6 +67,41 @@ window.MF = {
       '<div class="chip ' + (c.ok ? "ok" : "warn") + '">' + c.title + ": " + (c.ok ? "可继续" : "阻断") + '</div> <span class="muted">' + c.detail + "</span><br/>"
     ).join("");
   },
+  renderFaces(el, faces) {
+    if (!el || !faces) return;
+    if (faces.error) { el.innerHTML = '<span class="chip warn">' + faces.error + "</span>"; return; }
+    const cut = faces.cutover || {};
+    const cutChip = '<span class="chip ' + (faces.reconciled ? "ok" : "warn") + '">切流 ' + (cut.flag || "—") +
+      "：" + (faces.reconciled ? "对账一致" : "对账不符") + "</span>";
+    const line1 = '<p>' + cutChip + '<span class="muted">' + (cut.mode || "") + "</span></p>";
+    const line2 = '<p><span class="chip warn">坏头拒因 ' + (faces.bad_head ? faces.bad_head.count : 0) +
+      '</span><span class="chip ok">正帧 ' + (faces.formal ? faces.formal.frame_count : 0) +
+      '</span><span class="chip ok">可解压 ' + (faces.inflate ? faces.inflate.decompressible : 0) +
+      '</span><span class="chip warn">影子入帧 ' + (faces.inflate ? faces.inflate.shadow_blocked : 0) + "</span></p>";
+    const keyRows = (faces.keys || []).map(k =>
+      '<div class="chip ' + (k.light === "reject" ? "warn" : k.light === "current" ? "ok" : "") + '">' +
+      k.key + " · " + k.badge + " · " + (k.advanceable ? "可推进" : "不可推进") + "</div>" +
+      (k.reason ? '<span class="muted">' + k.reason + "</span>" : "") + "<br/>"
+    ).join("");
+    const tear = (faces.torn_edges || []).map(t =>
+      '<div><span class="chip warn">影子入帧</span> <span class="muted">' + t.key + " · " + t.frame_no + "</span></div>"
+    ).join("");
+    const bad = (faces.mismatches || []).map(m =>
+      '<div><span class="chip warn">' + m.kind + '</span> <span class="muted">' + m.key + " · " + m.detail + "</span></div>"
+    ).join("");
+    el.innerHTML = line1 + line2 + keyRows +
+      (tear ? "<p class=\"muted\">影子入帧（不可解压）</p>" + tear : "") +
+      (bad ? "<p class=\"muted\">对账撕裂</p>" + bad : "");
+  },
+  async renderFacesFor(el) {
+    if (!el) return null;
+    try {
+      const ref = (document.getElementById("cross-ref") || {}).value || "";
+      const faces = await this.get("/api/gate/faces?ref=" + encodeURIComponent(ref.trim()));
+      this.renderFaces(el, faces);
+      return faces;
+    } catch (e) { el.textContent = e.message || String(e); return null; }
+  },
   async get(url) {
     const r = await fetch(url, { credentials: "same-origin", headers: this.headers() });
     if (r.status === 401) { this.setToken(""); location.href = "/login"; throw new Error("未登录"); }

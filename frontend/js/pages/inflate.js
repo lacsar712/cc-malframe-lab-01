@@ -7,6 +7,7 @@
     MF.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "job_no"]);
     const sum = await MF.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
+    await MF.renderFacesFor(document.getElementById("faces-box"));
   }
   function bind() {
     MF.wireChrome();
@@ -29,6 +30,7 @@
         const out = await MF.get("/api/gate/snapshot?ref=" + encodeURIComponent(ref));
         document.getElementById("cross-out").textContent = JSON.stringify(out, null, 2);
         MF.renderReadiness(document.getElementById("readiness-box"), out.readiness);
+        await MF.renderFacesFor(document.getElementById("faces-box"));
       } catch (ex) { MF.flash(ex, true); }
     };
 

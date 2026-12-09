@@ -2,8 +2,9 @@
 """畸形字节流对抗编解码台 · 样本入库。"""
 from __future__ import annotations
 from typing import Any
-from db import audit, connect, now_iso
+from db import audit, connect, now_iso, write_txn
 from services.policy import validate_status
+from services.stream_gate import BAD_STATUS, classify_fixture, rejection_note
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -25,6 +26,10 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     for key in ['sample_tag', 'blob_kind', 'size_bytes', 'fixture_path']:
         if data.get(key) in (None, ""):
             raise ValueError(f"{key}不能为空")
+    bad = classify_fixture(data.get("fixture_path"))
+    if bad:
+        data["status"] = bad["status"]
+        data["note"] = rejection_note(data.get("note"), bad["reason"])
     if "size_bytes" in data and "size_bytes" != "fixture_path":
         try:
             if data["size_bytes"] not in ("", None):
@@ -37,12 +42,11 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['sample_tag', 'blob_kind', 'size_bytes', 'fixture_path', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with write_txn() as conn:
         cur = conn.execute(
             "INSERT INTO sample_inbound (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
     audit("sample_inbound", item_id, "create", "样本入库写入", actor)
     item = get_item(item_id)
@@ -55,19 +59,26 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("sample_inbound", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+    with write_txn() as conn:
+        old = conn.execute("SELECT * FROM sample_inbound WHERE id=?", (item_id,)).fetchone()
+        if not old:
+            raise ValueError("记录不存在")
+        old = dict(old)
+        if str(old.get("status") or "") in BAD_STATUS and status != old.get("status"):
+            raise ValueError("坏头样本拒绝回刷：" + rejection_note("", "正式帧不得挂在坏头样本上"))
         conn.execute(
             "UPDATE sample_inbound SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("sample_inbound", item_id, "status", str(old.get("status")) + " -> " + status, actor)
-    item = get_item(item_id)
+        item = conn.execute("SELECT * FROM sample_inbound WHERE id=?", (item_id,)).fetchone()
+    item = dict(item) if item else None
     if not item:
         raise ValueError("记录不存在")
+    audit("sample_inbound", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+    if str(status).strip() in BAD_STATUS:
+        from services.frames_svc import cascade_sample_bad
+
+        cascade_sample_bad(str(item.get("sample_tag") or ""), "样本头转" + status, actor)
     return item
 
 
